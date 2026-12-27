@@ -1,29 +1,40 @@
-# File: /etc/sv/zram-init/run
 #!/bin/sh
+# File: /etc/sv/zram-init/run
 exec 2>&1
 
-# Verify zram kernel module availability
-if ! lsmod | grep -q "^zram"; then
+set -eu
+
+# Load zram module only if /dev/zram0 does not already exist (handles built-in CONFIG_ZRAM=y)
+if [ ! -b /dev/zram0 ]; then
     modprobe zram num_devices=1 || exit 1
 fi
 
-# Explicitly wait for the udev node creation
+# Wait briefly for udev to expose /dev/zram0
+retries=50
 while [ ! -b /dev/zram0 ]; do
+    retries=$((retries - 1))
+    [ "$retries" -gt 0 ] || { echo "zram-init: /dev/zram0 did not appear"; exit 1; }
     sleep 0.1
 done
 
-# Apply compressed target parameters via kernel sysfs nodes
-echo zstd > /sys/block/zram0/comp_algorithm
+# Reset if previously configured
+if grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
+    exec chpst -b zram-init-daemon pause
+fi
+echo 1 > /sys/block/zram0/reset 2>/dev/null || true
 
-# Compute physical memory limits to set the 150% ZRAM target size
-phys_mem=$(grep MemTotal /proc/meminfo | awk '{print $2}')
-zram_target=$(( phys_mem * 1536 )) # Convert 1.50 multiplier directly into Kilobytes
+# Use zstd when available
+if grep -qw zstd /sys/block/zram0/comp_algorithm 2>/dev/null; then
+    echo zstd > /sys/block/zram0/comp_algorithm
+fi
 
-echo "${zram_target}" > /sys/block/zram0/disksize
+# Compute 150% of physical RAM in bytes (MemTotal is KiB: KiB * 1024 * 1.5 = KiB * 1536)
+phys_mem=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+zram_target=$((phys_mem * 1536))
 
-# Initialize the swap block and mount with high priority
+echo "$zram_target" > /sys/block/zram0/disksize
+
 mkswap -U clear /dev/zram0
 swapon -p 100 --discard /dev/zram0
 
-# Keep the runit service resident to track lifecycle dependencies
 exec chpst -b zram-init-daemon pause

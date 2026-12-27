@@ -1,1 +1,3 @@
-root=UUID=auto rw quiet loglevel=3 mitigations=off zswap.enabled=0 preempt=full threadirqs amdgpu.freesync_video=1
+# Default kernel cmdline template for Aetheris OS.
+# Note: root=UUID=<uuid> must be populated by VelocityInstall / bootloader generator.
+rw quiet loglevel=3 zswap.enabled=0 preempt=full threadirqs

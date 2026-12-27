@@ -2,7 +2,7 @@
 <!-- Tauri/Svelte App Detail Page with Flatpak Permission Manager overrides -->
 
 <script>
-  import { onMount, createEventDispatcher } from 'svelte';
+  import { onMount, onDestroy, createEventDispatcher } from 'svelte';
   const dispatch = createEventDispatcher();
 
   const { invoke } = window.__TAURI__.core;
@@ -13,6 +13,9 @@
   let isInstalling = false;
   let isInstalled = app.installed;
   let actionText = "";
+  let pendingAction = null; // 'install' | 'remove' | null
+  let actionError = "";
+  let unlisteners = [];
 
   // Flatpak Permission overrides data structure
   let permissions = {
@@ -24,12 +27,12 @@
       "wayland": true,
       "x11": false,
       "network": true
-    }
+    },
+    devices: {}
   };
 
   onMount(async () => {
-    // Listen to libxbps background progress events streamed from Rust
-    window.__TAURI__.event.listen('xbps-progress', (event) => {
+    const uProgress = await window.__TAURI__.event.listen('xbps-progress', (event) => {
       const payload = event.payload;
       if (payload.package === app.id) {
         actionText = `${payload.action}...`;
@@ -37,26 +40,41 @@
       }
     });
 
-    window.__TAURI__.event.listen('xbps-complete', (event) => {
+    const uComplete = await window.__TAURI__.event.listen('xbps-complete', (event) => {
       if (event.payload === app.id) {
+        const installed = pendingAction !== 'remove';
         isInstalling = false;
-        isInstalled = true;
-        app.installed = true;
+        isInstalled = installed;
+        app.installed = installed;
+        pendingAction = null;
+        actionError = "";
       }
     });
 
-    // Query flatpak permission overrides if it's a flatpak package
+    const uError = await window.__TAURI__.event.listen('xbps-error', (event) => {
+      isInstalling = false;
+      pendingAction = null;
+      actionError = String(event.payload || "Operation failed.");
+    });
+
+    unlisteners = [uProgress, uComplete, uError];
+
     if (app.source === 'flatpak') {
       try {
         const result = await invoke('get_flatpak_permissions', {
           appId: app.id,
           isSystem: false
         });
-        // Merge returned permissions into local overrides map if found
-        if (result && Object.keys(result.filesystems).length > 0) {
+        if (
+          result &&
+          (Object.keys(result.filesystems || {}).length > 0 ||
+            Object.keys(result.sockets || {}).length > 0 ||
+            Object.keys(result.devices || {}).length > 0)
+        ) {
           permissions = {
             filesystems: { ...permissions.filesystems, ...result.filesystems },
-            sockets: { ...permissions.sockets, ...result.sockets }
+            sockets: { ...permissions.sockets, ...result.sockets },
+            devices: { ...permissions.devices, ...result.devices }
           };
         }
       } catch (e) {
@@ -65,46 +83,51 @@
     }
   });
 
+  onDestroy(() => {
+    for (const unlisten of unlisteners) {
+      if (typeof unlisten === 'function') unlisten();
+    }
+    unlisteners = [];
+  });
+
   async function triggerInstall() {
     isInstalling = true;
     installPercent = 0;
+    pendingAction = 'install';
+    actionError = "";
     actionText = "Queuing transaction...";
 
     if (app.source === 'flatpak') {
-      // Simulate Flatpak transaction progress stream
-      setTimeout(() => { actionText = "Downloading runtime dependencies..."; installPercent = 30; }, 500);
-      setTimeout(() => { actionText = "Installing flatpak application..."; installPercent = 70; }, 1500);
-      setTimeout(() => {
-        isInstalling = false;
-        isInstalled = true;
-        app.installed = true;
-      }, 2500);
+      actionError = "Flatpak install backend is not yet wired.";
+      isInstalling = false;
+      pendingAction = null;
     } else {
-      // Call direct C libxbps FFI binding command in Rust
       try {
         await invoke('install_package', { pkgName: app.id });
       } catch (e) {
         isInstalling = false;
-        alert(`Installation failed: ${e}`);
+        pendingAction = null;
+        actionError = `Installation failed: ${e}`;
       }
     }
   }
 
   async function triggerRemove() {
     isInstalling = true;
+    pendingAction = 'remove';
+    actionError = "";
     actionText = "Removing application...";
     if (app.source === 'flatpak') {
-      setTimeout(() => {
-        isInstalling = false;
-        isInstalled = false;
-        app.installed = false;
-      }, 1500);
+      actionError = "Flatpak remove backend is not yet wired.";
+      isInstalling = false;
+      pendingAction = null;
     } else {
       try {
         await invoke('remove_package', { pkgName: app.id });
       } catch (e) {
         isInstalling = false;
-        alert(`Removal failed: ${e}`);
+        pendingAction = null;
+        actionError = `Removal failed: ${e}`;
       }
     }
   }
@@ -112,6 +135,7 @@
   async function togglePermission(category, key, currentValue) {
     if (app.source !== 'flatpak') return;
 
+    const prev = permissions[category][key];
     permissions[category][key] = !currentValue;
 
     try {
@@ -120,12 +144,13 @@
           app_id: app.id,
           filesystems: permissions.filesystems,
           sockets: permissions.sockets,
-          devices: {}
+          devices: permissions.devices
         },
         isSystem: false
       });
     } catch (e) {
-      console.error("Failed to save flatpak permissions", e);
+      permissions[category][key] = prev;
+      actionError = `Failed to save Flatpak permissions: ${e}`;
     }
   }
 </script>
@@ -159,6 +184,10 @@
       {/if}
     </div>
   </section>
+
+  {#if actionError}
+    <p role="alert" style="color: #EF4444; font-size: 13px; margin: 0;">{actionError}</p>
+  {/if}
 
   <!-- Description Section -->
   <section class="app-body">

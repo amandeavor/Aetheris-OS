@@ -1,33 +1,55 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // File: velocitystore/src-tauri/src/flatpak.rs
-// Custom Rust INI parser to manage Flatpak application sandbox overrides.
+// Safe Flatpak override INI manager with strict app_id validation.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use serde::{Serialize, Deserialize};
+use std::fs;
+use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct FlatpakPermissions {
     pub app_id: String,
-    pub filesystems: HashMap<String, bool>, // path -> allowed (true) or blocked (false)
-    pub sockets: HashMap<String, bool>,     // socket -> allowed (true) or blocked (false)
-    pub devices: HashMap<String, bool>,     // device -> allowed (true) or blocked (false)
+    pub filesystems: HashMap<String, bool>,
+    pub sockets: HashMap<String, bool>,
+    pub devices: HashMap<String, bool>,
 }
 
-fn get_override_path(app_id: &str, is_system: bool) -> PathBuf {
+fn is_valid_app_id(app_id: &str) -> bool {
+    if app_id == "global" {
+        return true;
+    }
+    !app_id.is_empty()
+        && !app_id.starts_with('.')
+        && !app_id.contains('/')
+        && !app_id.contains('\\')
+        && !app_id.contains("..")
+        && app_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn get_override_path(app_id: &str, is_system: bool) -> Result<PathBuf, String> {
+    if !is_valid_app_id(app_id) {
+        return Err(format!("Invalid Flatpak app_id: {}", app_id));
+    }
     if is_system {
-        PathBuf::from(format!("/var/lib/flatpak/overrides/{}", app_id))
+        Ok(PathBuf::from("/var/lib/flatpak/overrides").join(app_id))
     } else {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-        PathBuf::from(format!("{}/.local/share/flatpak/overrides/{}", home, app_id))
+        let home = std::env::var("HOME")
+            .map_err(|_| "HOME environment variable is not set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join(".local/share/flatpak/overrides")
+            .join(app_id))
     }
 }
 
-// 1. Read flatpak overrides INI file and parse permissions
 #[tauri::command]
-pub fn get_flatpak_permissions(app_id: String, is_system: bool) -> Result<FlatpakPermissions, String> {
-    let path = get_override_path(&app_id, is_system);
+pub fn get_flatpak_permissions(
+    app_id: String,
+    is_system: bool,
+) -> Result<FlatpakPermissions, String> {
+    let path = get_override_path(&app_id, is_system)?;
     let mut perms = FlatpakPermissions {
         app_id,
         filesystems: HashMap::new(),
@@ -43,53 +65,29 @@ pub fn get_flatpak_permissions(app_id: String, is_system: bool) -> Result<Flatpa
         .map_err(|e| format!("Failed to read flatpak override file: {}", e))?;
 
     let mut current_section = String::new();
-
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
             continue;
         }
-
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             current_section = trimmed[1..trimmed.len() - 1].to_string();
             continue;
         }
-
         if current_section == "Context" {
-            if let Some(pos) = trimmed.find('=') {
-                let key = trimmed[..pos].trim();
-                let val = trimmed[pos + 1..].trim();
-                let items: Vec<&str> = val.split(';').filter(|s| !s.is_empty()).collect();
-
-                match key {
-                    "filesystems" => {
-                        for item in items {
-                            if item.starts_with('!') {
-                                perms.filesystems.insert(item[1..].to_string(), false);
-                            } else {
-                                perms.filesystems.insert(item.to_string(), true);
-                            }
-                        }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let target = match k.trim() {
+                    "filesystems" => &mut perms.filesystems,
+                    "sockets" => &mut perms.sockets,
+                    "devices" => &mut perms.devices,
+                    _ => continue,
+                };
+                for item in v.trim().split(';').filter(|s| !s.is_empty()) {
+                    if let Some(stripped) = item.strip_prefix('!') {
+                        target.insert(stripped.to_string(), false);
+                    } else {
+                        target.insert(item.to_string(), true);
                     }
-                    "sockets" => {
-                        for item in items {
-                            if item.starts_with('!') {
-                                perms.sockets.insert(item[1..].to_string(), false);
-                            } else {
-                                perms.sockets.insert(item.to_string(), true);
-                            }
-                        }
-                    }
-                    "devices" => {
-                        for item in items {
-                            if item.starts_with('!') {
-                                perms.devices.insert(item[1..].to_string(), false);
-                            } else {
-                                perms.devices.insert(item.to_string(), true);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
@@ -98,56 +96,75 @@ pub fn get_flatpak_permissions(app_id: String, is_system: bool) -> Result<Flatpa
     Ok(perms)
 }
 
-// 2. Write updated permissions back to the flatpak overrides INI file
+fn format_override_list(map: &HashMap<String, bool>) -> String {
+    let mut entries: Vec<(&String, &bool)> = map.iter().collect();
+    entries.sort_by_key(|(k, _)| k.as_str());
+    let mut out = String::new();
+    for (name, allowed) in entries {
+        if *allowed {
+            out.push_str(&format!("{};", name));
+        } else {
+            out.push_str(&format!("!{};", name));
+        }
+    }
+    out
+}
+
 #[tauri::command]
 pub fn save_flatpak_permissions(perms: FlatpakPermissions, is_system: bool) -> Result<bool, String> {
-    let path = get_override_path(&perms.app_id, is_system);
-
-    // Ensure parent directory exists
+    let path = get_override_path(&perms.app_id, is_system)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create directories: {}", e))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create override directories: {}", e))?;
     }
 
-    let mut output = String::new();
-    output.push_str("[Context]\n");
+    // Preserve unknown sections and unknown [Context] keys from existing file.
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut preserved_lines: Vec<String> = Vec::new();
+    let mut current_section = String::new();
 
-    // Write Filesystems overrides
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current_section = trimmed[1..trimmed.len() - 1].to_string();
+            if current_section != "Context" {
+                preserved_lines.push(line.to_string());
+            }
+            continue;
+        }
+        if current_section == "Context" {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                if matches!(k.trim(), "filesystems" | "sockets" | "devices") {
+                    continue;
+                }
+            }
+            if !trimmed.is_empty() {
+                preserved_lines.push(line.to_string());
+            }
+        } else if !trimmed.is_empty() {
+            preserved_lines.push(line.to_string());
+        }
+    }
+
+    let mut output = String::from("[Context]\n");
     if !perms.filesystems.is_empty() {
-        let mut fs_str = String::new();
-        for (fs_path, allowed) in &perms.filesystems {
-            if *allowed {
-                fs_str.push_str(&format!("{};", fs_path));
-            } else {
-                fs_str.push_str(&format!("!{};", fs_path));
-            }
-        }
-        output.push_str(&format!("filesystems={}\n", fs_str));
+        output.push_str(&format!(
+            "filesystems={}\n",
+            format_override_list(&perms.filesystems)
+        ));
     }
-
-    // Write Sockets overrides
     if !perms.sockets.is_empty() {
-        let mut sock_str = String::new();
-        for (sock, allowed) in &perms.sockets {
-            if *allowed {
-                sock_str.push_str(&format!("{};", sock));
-            } else {
-                sock_str.push_str(&format!("!{};", sock));
-            }
-        }
-        output.push_str(&format!("sockets={}\n", sock_str));
+        output.push_str(&format!("sockets={}\n", format_override_list(&perms.sockets)));
     }
-
-    // Write Devices overrides
     if !perms.devices.is_empty() {
-        let mut dev_str = String::new();
-        for (dev, allowed) in &perms.devices {
-            if *allowed {
-                dev_str.push_str(&format!("{};", dev));
-            } else {
-                dev_str.push_str(&format!("!{};", dev));
-            }
+        output.push_str(&format!("devices={}\n", format_override_list(&perms.devices)));
+    }
+    for line in preserved_lines {
+        if line.starts_with('[') && !output.ends_with("\n\n") {
+            output.push('\n');
         }
-        output.push_str(&format!("devices={}\n", dev_str));
+        output.push_str(&line);
+        output.push('\n');
     }
 
     fs::write(&path, output)

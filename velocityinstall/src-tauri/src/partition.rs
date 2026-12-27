@@ -32,9 +32,8 @@ pub fn check_bitlocker(app_handle: AppHandle, device_path: String) -> Result<boo
     let mut header = [0u8; 512];
     file.read_exact(&mut header).map_err(|e| format!("Failed to read partition header: {}", e))?;
 
-    // BitLocker Signature at offset 3: 0xEB 0x52 0x90 0x2D 0x46 0x56 0x45 ("-FVE")
-    let bitlocker_sig = [0xEB, 0x52, 0x90, 0x2D, 0x46, 0x56, 0x45];
-    let is_bitlocker = header[3..10] == bitlocker_sig;
+    // BitLocker boot sector: JMP (0xEB 0x52 0x90) at 0..3 and OEM ID "-FVE-FS-" at 3..11
+    let is_bitlocker = header[0..3] == [0xEB, 0x52, 0x90] && &header[3..11] == b"-FVE-FS-";
     if is_bitlocker {
         app_handle.emit("bitlocker-detected", true).ok();
     }
@@ -76,14 +75,8 @@ pub fn get_disks() -> Result<Vec<DiskInfo>, String> {
     let sys_block = Path::new("/sys/block");
 
     if !sys_block.exists() {
-        // Fallback or testing stub for non-Linux hosts
-        return Ok(vec![DiskInfo {
-            name: "sda".into(),
-            path: "/dev/sda".into(),
-            size_bytes: 1000204886016, // 1TB
-            model: "Seagate Laptop Thin SSHD".into(),
-            is_read_only: false,
-        }]);
+        // Never expose a fake disk as a real installation target.
+        return Ok(Vec::new());
     }
 
     let entries = fs::read_dir(sys_block).map_err(|e| format!("Failed to read block devices: {}", e))?;
@@ -133,6 +126,17 @@ pub fn get_disks() -> Result<Vec<DiskInfo>, String> {
 // 2. Formats disk and sets up GPT, EFI, and Root partitions (optionally LUKS2 encrypted)
 #[tauri::command]
 pub fn create_partition_layout(disk_path: String, password: Option<String>) -> Result<PartitionLayoutResult, String> {
+    if !disk_path.starts_with("/dev/") || disk_path.contains("..") {
+        return Err(format!("Refusing invalid device path: {}", disk_path));
+    }
+    if !Path::new(&disk_path).exists() {
+        return Err(format!("Target block device does not exist: {}", disk_path));
+    }
+    if let Some(ref pass) = password {
+        if pass.is_empty() {
+            return Err("LUKS2 passphrase cannot be empty".into());
+        }
+    }
     println!("Creating partition layout on disk: {}", disk_path);
 
     // Initialize GPT label using parted
@@ -156,14 +160,17 @@ pub fn create_partition_layout(disk_path: String, password: Option<String>) -> R
     }
 
     // Set EFI boot/esp flags
-    Command::new("parted")
-        .args(&["-s", &disk_path, "set", "1", "esp", "on"])
+    let esp_status = Command::new("parted")
+        .args(["-s", &disk_path, "set", "1", "esp", "on"])
         .status()
-        .ok();
+        .map_err(|e| format!("Failed to set ESP flag: {}", e))?;
+    if !esp_status.success() {
+        return Err("parted set 1 esp on failed".into());
+    }
 
     // Create Root Partition (rest of disk)
     let status = Command::new("parted")
-        .args(&["-s", &disk_path, "mkpart", "primary", "btrfs", "513MiB", "100%"])
+        .args(["-s", &disk_path, "mkpart", "primary", "btrfs", "513MiB", "100%"])
         .status()
         .map_err(|e| format!("Failed to create root partition: {}", e))?;
 
@@ -171,14 +178,18 @@ pub fn create_partition_layout(disk_path: String, password: Option<String>) -> R
         return Err("Failed to allocate root partition".into());
     }
 
-    // Identify partition devices (e.g. /dev/sda1, /dev/sda2 or /dev/nvme0n1p1, /dev/nvme0n1p2)
-    let is_nvme = disk_path.contains("nvme") || disk_path.contains("mmcblk");
-    let efi_part = if is_nvme { format!("{}p1", disk_path) } else { format!("{}1", disk_path) };
-    let root_part = if is_nvme { format!("{}p2", disk_path) } else { format!("{}2", disk_path) };
+    // Refresh kernel partition table and wait for udev nodes before formatting
+    let _ = Command::new("partprobe").arg(&disk_path).status();
+    let _ = Command::new("udevadm").arg("settle").status();
+
+    // Identify partition devices (append 'p' when disk path ends with a digit)
+    let needs_p = disk_path.chars().last().map_or(false, |c| c.is_ascii_digit());
+    let efi_part = if needs_p { format!("{}p1", disk_path) } else { format!("{}1", disk_path) };
+    let root_part = if needs_p { format!("{}p2", disk_path) } else { format!("{}2", disk_path) };
 
     // Format EFI Partition as FAT32
     let status = Command::new("mkfs.vfat")
-        .args(&["-F32", &efi_part])
+        .args(["-F32", &efi_part])
         .status()
         .map_err(|e| format!("Failed to format EFI partition: {}", e))?;
 
@@ -192,13 +203,14 @@ pub fn create_partition_layout(disk_path: String, password: Option<String>) -> R
     if let Some(pass) = password {
         println!("Encrypting root partition: {}", root_part);
 
-        // Write password to temporary file or pipe to cryptsetup
         let mut crypt_cmd = Command::new("cryptsetup");
-        crypt_cmd.args(&[
+        crypt_cmd.args([
             "luksFormat",
+            "--batch-mode",
             "--type", "luks2",
             "--pbkdf", "argon2id",
-            &root_part
+            "--key-file", "-",
+            &root_part,
         ]);
 
         // Feed password into cryptsetup via stdin
@@ -210,8 +222,9 @@ pub fn create_partition_layout(disk_path: String, password: Option<String>) -> R
         {
             use std::io::Write;
             let stdin = child.stdin.as_mut().ok_or("Failed to open cryptsetup stdin")?;
-            stdin.write_all(pass.as_bytes()).ok();
-            stdin.write_all(b"\n").ok();
+            stdin
+                .write_all(pass.as_bytes())
+                .map_err(|e| format!("Failed to write LUKS2 passphrase: {}", e))?;
         }
 
         let crypt_status = child.wait().map_err(|e| format!("cryptsetup wait error: {}", e))?;
@@ -221,7 +234,7 @@ pub fn create_partition_layout(disk_path: String, password: Option<String>) -> R
 
         // Open the encrypted device
         let mut open_cmd = Command::new("cryptsetup");
-        open_cmd.args(&["open", &root_part, "aetheris_crypt"]);
+        open_cmd.args(["open", "--key-file", "-", &root_part, "aetheris_crypt"]);
 
         let mut open_child = open_cmd
             .stdin(std::process::Stdio::piped())
@@ -231,21 +244,16 @@ pub fn create_partition_layout(disk_path: String, password: Option<String>) -> R
         {
             use std::io::Write;
             let stdin = open_child.stdin.as_mut().ok_or("Failed to open stdin for cryptsetup open")?;
-            stdin.write_all(pass.as_bytes()).ok();
-            stdin.write_all(b"\n").ok();
+            stdin
+                .write_all(pass.as_bytes())
+                .map_err(|e| format!("Failed to write LUKS2 passphrase: {}", e))?;
         }
 
-        let open_status = open_child.wait().ok();
-        if open_status.map_or(false, |s| s.success()) {
+        let open_status = open_child
+            .wait()
+            .map_err(|e| format!("cryptsetup open wait error: {}", e))?;
+        if open_status.success() {
             final_root = "/dev/mapper/aetheris_crypt".to_string();
-
-            // Try to bind the LUKS2 container key to TPM2 registers PCR 7 + 15
-            // Using systemd-cryptenroll if available
-            println!("Attempting TPM2 enrollment for automatic Secure Boot unlock...");
-            Command::new("systemd-cryptenroll")
-                .args(&["--tpm2-device=auto", "--tpm2-pcrs=7+15", &root_part])
-                .status()
-                .ok();
         } else {
             return Err("Failed to map encrypted volume".into());
         }
@@ -253,7 +261,7 @@ pub fn create_partition_layout(disk_path: String, password: Option<String>) -> R
 
     // Format final root target as Btrfs
     let status = Command::new("mkfs.btrfs")
-        .args(&["-f", &final_root])
+        .args(["-f", &final_root])
         .status()
         .map_err(|e| format!("Failed to format Btrfs root: {}", e))?;
 
@@ -271,34 +279,55 @@ pub fn create_partition_layout(disk_path: String, password: Option<String>) -> R
 // 3. Create Btrfs subvolumes for snap-backups, logs, home files
 #[tauri::command]
 pub fn create_btrfs_subvolumes(root_device: String, mount_target: String) -> Result<bool, String> {
-    println!("Creating Btrfs subvolume layout on {} at {}", root_device, mount_target);
+    if !root_device.starts_with("/dev/") || root_device.contains("..") {
+        return Err(format!("Refusing invalid root device: {}", root_device));
+    }
+    println!("Creating Btrfs subvolume layout on {} (target {})", root_device, mount_target);
 
-    let temp_mount = "/tmp/aetheris_btrfs_setup";
-    fs::create_dir_all(temp_mount).ok();
+    let temp_mount = std::env::temp_dir().join(format!("aetheris_btrfs_{}", std::process::id()));
+    let temp_mount_str = temp_mount.to_string_lossy().into_owned();
+    fs::create_dir_all(&temp_mount)
+        .map_err(|e| format!("Failed to create temp mount dir: {}", e))?;
 
-    // Mount root Btrfs filesystem temporarily
     let status = Command::new("mount")
-        .args(&[&root_device, temp_mount])
+        .args([&root_device, &temp_mount_str])
         .status()
         .map_err(|e| format!("Mount error: {}", e))?;
 
     if !status.success() {
+        let _ = fs::remove_dir(&temp_mount);
         return Err("Failed to mount Btrfs device for subvolume creation".into());
     }
 
-    // Define standard macOS-like subvolumes
-    let subvolumes = vec!["@root", "@home", "@snapshots", "@log", "@cache"];
+    let subvolumes = ["@root", "@home", "@snapshots", "@log", "@cache"];
+    let mut create_err: Option<String> = None;
     for subvol in subvolumes {
-        let subvol_path = format!("{}/{}", temp_mount, subvol);
-        Command::new("btrfs")
-            .args(&["subvolume", "create", &subvol_path])
+        let subvol_path = format!("{}/{}", temp_mount_str, subvol);
+        match Command::new("btrfs")
+            .args(["subvolume", "create", &subvol_path])
             .status()
-            .ok();
+        {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                create_err = Some(format!("btrfs subvolume create {} failed ({})", subvol, s));
+                break;
+            }
+            Err(e) => {
+                create_err = Some(format!("Failed to invoke btrfs for {}: {}", subvol, e));
+                break;
+            }
+        }
     }
 
-    // Unmount temporary path
-    Command::new("umount").arg(temp_mount).status().ok();
-    fs::remove_dir(temp_mount).ok();
+    let umount_status = Command::new("umount").arg(&temp_mount_str).status();
+    let _ = fs::remove_dir(&temp_mount);
+
+    if let Some(err) = create_err {
+        return Err(err);
+    }
+    if !umount_status.map_or(false, |s| s.success()) {
+        return Err("Failed to unmount temporary Btrfs mountpoint".into());
+    }
 
     Ok(true)
 }

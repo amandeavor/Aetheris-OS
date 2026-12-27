@@ -1,10 +1,8 @@
 #!/bin/sh
 exec 2>&1
 
-# Wait for dbus system socket to prevent startup crash loops
-while [ ! -S /run/dbus/system_bus_socket ]; do
-    echo "scx_loader: Waiting for dbus system socket..."
-    sleep 0.5
-done
+[ -x /usr/bin/scx_loader ] || exec pause
+
+sv check dbus >/dev/null || exit 1
 
 exec /usr/bin/scx_loader --config /etc/scx_loader.toml

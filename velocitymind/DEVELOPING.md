@@ -1,9 +1,7 @@
 # VelocityMind local development (safe mode)
 
-> [!WARNING]
-> Current socket behavior is intentionally **not** the target security model.  
-> `velocitymind/daemon.c` currently binds `/tmp/velocitymind.sock` and applies mode `0666`, which means other local users could write focus events.  
-> Do **not** expose this socket across users or treat it as hardened. Follow the redesign tracked in [amandeavor/Aetheris-OS#17](https://github.com/amandeavor/Aetheris-OS/issues/17).
+> [!NOTE]
+> `velocitymind/daemon.c` listens on `/run/velocitymind/velocitymind.sock` (mode `0660` via `umask(0117)`) and supports `VELOCITYMIND_SOCKET` and `VELOCITYMIND_DB` overrides for safe unprivileged local testing.
 
 ## Required dependencies
 
@@ -18,8 +16,8 @@ For optional manual hook validation:
 ## What each part does today
 
 - **Daemon (`velocitymind/daemon.c`)**
-  - Listens on UNIX socket `/tmp/velocitymind.sock`
-  - Stores application transitions in SQLite (`/var/lib/velocitymind/history.db`, fallback `./history.db` if `/var/lib/velocitymind` is not writable)
+  - Listens on UNIX socket `/run/velocitymind/velocitymind.sock` (override via `VELOCITYMIND_SOCKET`)
+  - Stores application transitions in SQLite (`/var/lib/velocitymind/history.db`, override via `VELOCITYMIND_DB`)
   - Predicts likely next app and triggers page-cache prefetch for binaries and learned libraries
 - **Database**
   - `transitions`: first-order transition counts (`from_app -> to_app`) by time bin

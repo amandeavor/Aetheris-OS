@@ -5,48 +5,27 @@
 
 mod partition;
 
-use std::fs;
-use std::path::Path;
 use serde::Deserialize;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::process::Command;
-use landlock::{Ruleset, ABI, AccessFs, PathBeneath, PathFd};
 
-fn restrict_filesystem() -> Result<(), Box<dyn std::error::Error>> {
-    let abi = landlock::compatible_abi();
-    let mut ruleset = Ruleset::new(abi)?;
-
-    let read_access = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute;
-    let write_access = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute | AccessFs::WriteFile | AccessFs::RemoveFile | AccessFs::RemoveDir;
-
-    // ReadOnly directories
-    let readonly_paths = ["/usr", "/lib", "/lib64", "/etc"];
-    for path in readonly_paths {
-        if let Ok(fd) = PathFd::new(path) {
-            ruleset.add_rule(PathBeneath::new(fd, read_access))?;
-        }
-    }
-
-    // ReadWrite directories
-    let readwrite_paths = ["/tmp", "/run", "/var/log"];
-    for path in readwrite_paths {
-        if let Ok(fd) = PathFd::new(path) {
-            ruleset.add_rule(PathBeneath::new(fd, write_access))?;
-        }
-    }
-
-    let _status = ruleset.restrict_self()?;
-    Ok(())
-}
-
-fn apply_landlock_sandbox() {
-    if let Err(e) = restrict_filesystem() {
-        eprintln!("Landlock sandbox check: {}", e);
+fn append_install_log(msg: &str) {
+    let _ = fs::create_dir_all("/var/log");
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/var/log/aetheris-install.log")
+    {
+        let _ = writeln!(file, "{}", msg);
     }
 }
 
 #[derive(Deserialize)]
 struct AutoInstallConfig {
     install: InstallConfig,
+    #[allow(dead_code)]
     user: UserConfig,
 }
 
@@ -57,13 +36,17 @@ struct InstallConfig {
     encryption: bool,
     encryption_passphrase: Option<String>,
     wipe: bool,
+    #[serde(default)]
+    confirm_unattended_wipe: bool,
     locale: String,
     timezone: String,
 }
 
 #[derive(Deserialize)]
 struct UserConfig {
+    #[allow(dead_code)]
     username: String,
+    #[allow(dead_code)]
     password_hash: String,
 }
 
@@ -73,65 +56,98 @@ fn check_and_run_autoinstall() {
         return;
     }
 
-    println!("OOBE: OEM autoinstall.toml found. Initiating silent installation...");
+    let content = match fs::read_to_string(autoinstall_path) {
+        Ok(c) => c,
+        Err(e) => {
+            append_install_log(&format!("Failed to read autoinstall.toml: {}", e));
+            return;
+        }
+    };
 
-    // Write setup logs
-    fs::create_dir_all("/var/log").ok();
-    fs::write("/var/log/aetheris-install.log", "Starting silent installation...\n").ok();
+    let config = match toml::from_str::<AutoInstallConfig>(&content) {
+        Ok(c) => c,
+        Err(e) => {
+            append_install_log(&format!("Failed to parse autoinstall.toml: {}", e));
+            return;
+        }
+    };
 
-    // Parse TOML
-    if let Ok(content) = fs::read_to_string(autoinstall_path) {
-        if let Ok(config) = toml::from_str::<AutoInstallConfig>(&content) {
-            let log_msg = format!(
-                "Target Disk: {}\nLocale: {}\nTimezone: {}\nWipe: {}\n",
-                config.install.target_disk, config.install.locale, config.install.timezone, config.install.wipe
-            );
-            fs::write("/var/log/aetheris-install.log", log_msg).ok();
+    // Fail closed: never wipe a disk unattended unless both flags are explicitly true.
+    if !config.install.confirm_unattended_wipe || !config.install.wipe {
+        append_install_log(
+            "autoinstall.toml ignored: both wipe and confirm_unattended_wipe must be explicitly true.",
+        );
+        eprintln!(
+            "VelocityInstall: Ignoring /boot/autoinstall.toml because wipe/confirm_unattended_wipe are not both true."
+        );
+        return;
+    }
 
-            // Execute partition layout
-            let layout_res = partition::create_partition_layout(
-                config.install.target_disk.clone(),
-                if config.install.encryption { config.install.encryption_passphrase.clone() } else { None }
-            );
+    if !config.install.target_disk.starts_with("/dev/") || config.install.target_disk.contains("..") {
+        append_install_log(&format!(
+            "autoinstall.toml rejected: invalid target_disk '{}'",
+            config.install.target_disk
+        ));
+        return;
+    }
 
-            match layout_res {
-                Ok(res) => {
-                    fs::write("/var/log/aetheris-install.log", "Partitioning complete. Creating Btrfs subvolumes...\n").ok();
-                    // Setup Btrfs subvolumes
-                    if config.install.partition_strategy == "btrfs" {
-                        partition::create_btrfs_subvolumes(res.root_device, "/mnt".to_string()).ok();
-                    }
+    append_install_log(&format!(
+        "Starting unattended installation: disk={} locale={} timezone={} wipe={}",
+        config.install.target_disk,
+        config.install.locale,
+        config.install.timezone,
+        config.install.wipe
+    ));
 
-                    fs::write("/var/log/aetheris-install.log", "Installation complete. Rebooting...\n").ok();
-                    // Trigger reboot on completion
-                    Command::new("reboot").spawn().ok();
-                    std::process::exit(0);
-                }
-                Err(e) => {
-                    let err_msg = format!("Silent autoinstall failed: {}\n", e);
-                    fs::write("/var/log/aetheris-install.log", err_msg).ok();
+    let layout_res = partition::create_partition_layout(
+        config.install.target_disk.clone(),
+        if config.install.encryption {
+            config.install.encryption_passphrase.clone()
+        } else {
+            None
+        },
+    );
+
+    match layout_res {
+        Ok(res) => {
+            append_install_log("Partitioning complete.");
+            if config.install.partition_strategy == "btrfs" {
+                if let Err(e) = partition::create_btrfs_subvolumes(res.root_device, "/mnt".to_string()) {
+                    append_install_log(&format!("Btrfs subvolume setup failed: {}", e));
                     std::process::exit(1);
                 }
             }
+            append_install_log("Unattended partitioning completed.");
+        }
+        Err(e) => {
+            append_install_log(&format!("Silent autoinstall failed: {}", e));
+            std::process::exit(1);
         }
     }
 }
 
-fn main() {
-    // Apply Landlock filesystem restrictions
-    apply_landlock_sandbox();
+#[tauri::command]
+fn reboot_system() -> Result<(), String> {
+    let status = Command::new("reboot")
+        .status()
+        .map_err(|e| format!("Failed to trigger reboot: {}", e))?;
+    if !status.success() {
+        return Err(format!("reboot exited with status {}", status));
+    }
+    Ok(())
+}
 
-    // Check for OEM preseeded automated installation first
+fn main() {
     check_and_run_autoinstall();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
             partition::get_disks,
             partition::create_partition_layout,
             partition::create_btrfs_subvolumes,
             partition::check_bitlocker,
-            partition::resize_ntfs_partition
+            partition::resize_ntfs_partition,
+            reboot_system
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

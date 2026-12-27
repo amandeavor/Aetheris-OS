@@ -82,7 +82,7 @@ fn parse_xml_file<P: AsRef<Path>>(path: P) -> Option<AppMetadata> {
                 current_tag.clear();
             }
             Ok(Event::Text(ref e)) => {
-                let text = e.unescape().ok()?.into_owned();
+                let text = e.decode().ok()?.into_owned();
                 match current_tag.as_str() {
                     "id" => id = text,
                     "name" => name = text,

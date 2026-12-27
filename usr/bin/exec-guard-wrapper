@@ -1,34 +1,47 @@
 #!/bin/bash
 # File: /usr/bin/exec-guard-wrapper
-set -eo pipefail
+set -euo pipefail
 
-TARGET_BIN=$(realpath "$1")
-BIN_NAME=$(basename "$TARGET_BIN")
+[ "$#" -ge 1 ] || { echo "Usage: exec-guard-wrapper <path-to-exe-or-msi>" >&2; exit 2; }
+TARGET_BIN=$(realpath -- "$1")
+[ -f "$TARGET_BIN" ] || { echo "Error: File not found: $TARGET_BIN" >&2; exit 1; }
+
+BIN_NAME=$(basename -- "$TARGET_BIN")
+BIN_NAME_LOWER="${BIN_NAME,,}"
 APP_DB="/usr/share/exec-guard/app_db.json"
 
-# Check if a native package recommendation exists in the database
-MATCH=$(jq --arg bin "$BIN_NAME" '.apps[] | select(.executables[] == $bin)' "$APP_DB" || true)
+if [ -f "$APP_DB" ] && command -v jq >/dev/null 2>&1; then
+    MATCH=$(jq -c --arg bin "$BIN_NAME_LOWER" \
+        '[.apps[] | select(any(.executables[]; ascii_downcase == $bin))] | first // empty' \
+        "$APP_DB" 2>/dev/null || true)
 
-if [ -n "$MATCH" ]; then
-    NATIVE_PKG=$(echo "$MATCH" | jq -r '.alternative_package')
-    NATIVE_SRC=$(echo "$MATCH" | jq -r '.alternative_source')
-    ALERT_MSG=$(echo "$MATCH" | jq -r '.message')
+    if [ -n "$MATCH" ]; then
+        NATIVE_PKG=$(printf '%s' "$MATCH" | jq -r '.alternative_package // empty')
+        NATIVE_SRC=$(printf '%s' "$MATCH" | jq -r '.alternative_source // empty')
+        ALERT_MSG=$(printf '%s' "$MATCH" | jq -r '.message // empty')
 
-    # Prompt the user with options to install the native package
-    sfwbar-notify --title "Native App Available" \
-                  --body "$ALERT_MSG\nWould you like to install the optimized alternative?" \
-                  --action "install"
-
-    # If accepted, launch the installer in a terminal and exit
-    if [ "$?" -eq 0 ]; then
-        if [ "$NATIVE_SRC" = "xbps" ]; then
-            exec xterm -e "sudo xbps-install -S $NATIVE_PKG"
-        elif [ "$NATIVE_SRC" = "flatpak" ]; then
-            exec xterm -e "flatpak install flathub $NATIVE_PKG"
+        # Validate package identifier strictly before passing to any installer
+        if [[ "$NATIVE_PKG" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            if command -v notify-send >/dev/null 2>&1; then
+                ACTION=$(notify-send \
+                    --app-name="ExecGuard" \
+                    --action="install=Install Native" \
+                    --action="sandbox=Run Sandboxed" \
+                    "Native App Available" \
+                    "$ALERT_MSG" 2>/dev/null || true)
+                if [ "$ACTION" = "install" ]; then
+                    TERM_BIN=$(command -v foot || command -v xterm || true)
+                    if [ -n "$TERM_BIN" ]; then
+                        if [ "$NATIVE_SRC" = "xbps" ]; then
+                            exec "$TERM_BIN" -e sudo xbps-install -S -- "$NATIVE_PKG"
+                        elif [ "$NATIVE_SRC" = "flatpak" ]; then
+                            exec "$TERM_BIN" -e flatpak install flathub -- "$NATIVE_PKG"
+                        fi
+                    fi
+                fi
+            fi
         fi
-        exit 0
     fi
 fi
 
-# Fall back to bubblewrap sandbox execution if no native match is verified
 exec /usr/bin/exec-guard-sandbox "$TARGET_BIN"

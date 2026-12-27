@@ -1,50 +1,68 @@
 #!/bin/bash
 # File: /usr/bin/exec-guard-sandbox
-set -eo pipefail
+set -euo pipefail
 
-TARGET_BIN=$(realpath "$1")
-BIN_DIR=$(dirname "$TARGET_BIN")
+[ "$#" -ge 1 ] || { echo "Usage: exec-guard-sandbox <path-to-exe-or-msi>" >&2; exit 2; }
+TARGET_BIN=$(realpath -- "$1")
+[ -f "$TARGET_BIN" ] || { echo "Error: File not found: $TARGET_BIN" >&2; exit 1; }
+
+BIN_DIR=$(dirname -- "$TARGET_BIN")
+BIN_NAME=$(basename -- "$TARGET_BIN")
 EXTENSION="${TARGET_BIN##*.}"
 
-# Define persistent storage for the isolated application instance
-SANDBOX_HOME="$HOME/.local/share/aetheris_sandbox"
+# Per-app sandbox home to prevent cross-app persistence and tampering
+APP_KEY=$(printf '%s' "$TARGET_BIN" | sha256sum | cut -c1-16)
+SANDBOX_HOME="$HOME/.local/share/aetheris_sandbox/$APP_KEY"
 mkdir -p "$SANDBOX_HOME"
 
 if [ "${EXTENSION,,}" = "msi" ]; then
-    TARGET_NAME="target_app.msi"
-    WINE_ARGS=(/usr/bin/wine msiexec /i "$HOME/target_app.msi")
+    WINE_ARGS=(/usr/bin/wine msiexec /i "$HOME/app/$BIN_NAME")
 else
-    TARGET_NAME="target_app.exe"
-    WINE_ARGS=(/usr/bin/wine "$HOME/target_app.exe")
+    WINE_ARGS=(/usr/bin/wine "$HOME/app/$BIN_NAME")
 fi
 
-# Isolate execution within a hardened Bubblewrap container
+# Network access is opt-in (EXEC_GUARD_NET=1)
+NET_ARGS=()
+if [ "${EXEC_GUARD_NET:-0}" = "1" ]; then
+    NET_ARGS=(--share-net)
+fi
+
+WAYLAND_SOCK="${WAYLAND_DISPLAY:-wayland-0}"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
 exec bwrap \
     --unshare-all \
-    --share-net \
+    "${NET_ARGS[@]}" \
     --die-with-parent \
     --new-session \
     --hostname "aetheris-sandbox" \
     --ro-bind /usr /usr \
-    --ro-bind /bin /bin \
-    --ro-bind /lib /lib \
-    --ro-bind /lib64 /lib64 \
-    --ro-bind /etc/resolv.conf /etc/resolv.conf \
-    --ro-bind /etc/fonts /etc/fonts \
-    --ro-bind /etc/alternatives /etc/alternatives \
-    --ro-bind /usr/share/wine /usr/share/wine \
-    --ro-bind /usr/share/icons /usr/share/icons \
+    --ro-bind-try /bin /bin \
+    --ro-bind-try /sbin /sbin \
+    --ro-bind-try /lib /lib \
+    --ro-bind-try /lib64 /lib64 \
+    --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+    --ro-bind-try /etc/ssl/certs /etc/ssl/certs \
+    --ro-bind-try /etc/fonts /etc/fonts \
+    --ro-bind-try /etc/alternatives /etc/alternatives \
+    --ro-bind-try /usr/share/wine /usr/share/wine \
+    --ro-bind-try /usr/share/icons /usr/share/icons \
     --dev /dev \
+    --dev-bind-try /dev/dri /dev/dri \
     --proc /proc \
     --tmpfs /tmp \
     --tmpfs /run \
     --tmpfs "$HOME" \
     --bind "$SANDBOX_HOME" "$HOME" \
-    --ro-bind "$TARGET_BIN" "$HOME/$TARGET_NAME" \
-    --ro-bind-try "$XDG_RUNTIME_DIR/wayland-0" "$XDG_RUNTIME_DIR/wayland-0" \
+    --ro-bind "$BIN_DIR" "$HOME/app" \
+    --dir "$RUNTIME_DIR" \
+    --ro-bind-try "$RUNTIME_DIR/$WAYLAND_SOCK" "$RUNTIME_DIR/$WAYLAND_SOCK" \
+    --ro-bind-try "$RUNTIME_DIR/pipewire-0" "$RUNTIME_DIR/pipewire-0" \
+    --ro-bind-try "$RUNTIME_DIR/pulse" "$RUNTIME_DIR/pulse" \
     --setenv HOME "$HOME" \
     --setenv PATH "/usr/bin:/bin" \
-    --setenv WAYLAND_DISPLAY "wayland-0" \
+    --setenv XDG_RUNTIME_DIR "$RUNTIME_DIR" \
+    --setenv WAYLAND_DISPLAY "$WAYLAND_SOCK" \
     --setenv WINEDEBUG "-all" \
     --chdir "$HOME" \
     "${WINE_ARGS[@]}"

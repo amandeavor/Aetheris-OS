@@ -1,5 +1,5 @@
-# File: /etc/sv/zram-init/finish
 #!/bin/sh
+# File: /etc/sv/zram-init/finish
 # Teardown procedure for system reboots or service restarts
-swapoff /dev/zram0
-echo 1 > /sys/block/zram0/reset
+swapoff /dev/zram0 2>/dev/null || true
+echo 1 > /sys/block/zram0/reset 2>/dev/null || true
