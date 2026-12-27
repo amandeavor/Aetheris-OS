@@ -3,13 +3,14 @@
 // GTK4 + Libadwaita Out-of-Box Experience (OOBE) wizard for Aetheris OS.
 
 use adw::prelude::*;
+use gtk::glib;
 use gtk::prelude::*;
+use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use zeroize::Zeroize;
-use serde::Deserialize;
 
 // Secure wrapper structure to zeroize password buffer after setup completes
 #[derive(Zeroize)]
@@ -58,15 +59,27 @@ fn main() {
     application.connect_activate(|app| {
         // 1. Initialize background driver autoconfiguration (throttled for UI performance)
         thread::spawn(|| {
-            println!("OOBE: Spawning background hardware driver detection via chwd...");
+            println!("OOBE: Spawning background hardware driver detection via chwd_port...");
             let status = Command::new("nice")
-                .args(&["-n", "19", "ionice", "-c", "3", "chwd", "--autoconfigure"])
+                .args([
+                    "-n",
+                    "19",
+                    "ionice",
+                    "-c",
+                    "3",
+                    "chwd_port",
+                    "--autoconfigure",
+                ])
                 .status();
-            if let Ok(exit_code) = status {
-                if exit_code.success() {
+            match status {
+                Ok(exit_code) if exit_code.success() => {
                     println!("OOBE: Background hardware configuration completed successfully.");
-                } else {
-                    eprintln!("OOBE: chwd background process returned an error.");
+                }
+                Ok(exit_code) => {
+                    eprintln!("OOBE: chwd_port exited with status {}", exit_code);
+                }
+                Err(e) => {
+                    eprintln!("OOBE: Failed to spawn chwd_port: {}", e);
                 }
             }
         });
@@ -141,7 +154,7 @@ fn build_welcome_page(stack: &adw::ViewStack) -> gtk::Box {
     title_label.add_css_class("title-1");
 
     let desc_label = gtk::Label::new(Some(
-        "A lightweight, macOS-like Void Linux operating system built for responsiveness."
+        "A lightweight, macOS-like Void Linux operating system built for responsiveness.",
     ));
     desc_label.add_css_class("body");
 
@@ -171,7 +184,12 @@ fn build_welcome_page(stack: &adw::ViewStack) -> gtk::Box {
     large_text_switch.connect_state_set(|_, state| {
         let scaling_factor = if state { "1.5" } else { "1.0" };
         Command::new("gsettings")
-            .args(&["set", "org.gnome.desktop.interface", "text-scaling-factor", scaling_factor])
+            .args(&[
+                "set",
+                "org.gnome.desktop.interface",
+                "text-scaling-factor",
+                scaling_factor,
+            ])
             .status()
             .ok();
         glib::Propagation::Proceed
@@ -184,17 +202,18 @@ fn build_welcome_page(stack: &adw::ViewStack) -> gtk::Box {
     colorblind_row.set_subtitle("Apply red-green colorblindness overlay correction.");
     let colorblind_switch = gtk::Switch::new();
     colorblind_switch.connect_state_set(|_, state| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-        let css_dir = format!("{}/.config/gtk-4.0", home);
-        fs::create_dir_all(&css_dir).ok();
-        let css_path = format!("{}/gtk.css", css_dir);
+        if let Ok(home) = std::env::var("HOME") {
+            let css_dir = format!("{}/.config/gtk-4.0", home);
+            fs::create_dir_all(&css_dir).ok();
+            let css_path = format!("{}/a11y-colors.css", css_dir);
 
-        if state {
-            // Write a deuteranopia filter CSS overlay override
-            let css_override = "@define-color success_color #3B82F6;\n@define-color error_color #D97706;\n";
-            fs::write(css_path, css_override).ok();
-        } else {
-            fs::write(css_path, "").ok();
+            if state {
+                let css_override =
+                    "@define-color success_color #3B82F6;\n@define-color error_color #D97706;\n";
+                fs::write(css_path, css_override).ok();
+            } else {
+                fs::remove_file(css_path).ok();
+            }
         }
         glib::Propagation::Proceed
     });
@@ -282,35 +301,58 @@ struct WifiNetwork {
 }
 
 // Perform NetworkManager D-Bus WiFi scan
+fn nm_get_property<T>(
+    conn: &zbus::blocking::Connection,
+    path: &zbus::zvariant::ObjectPath<'_>,
+    iface: &str,
+    prop: &str,
+) -> Result<T, String>
+where
+    T: TryFrom<zbus::zvariant::OwnedValue>,
+    T::Error: std::fmt::Display,
+{
+    let msg = conn
+        .call_method(
+            Some("org.freedesktop.NetworkManager"),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(iface, prop),
+        )
+        .map_err(|e| e.to_string())?;
+    let val: zbus::zvariant::OwnedValue = msg.body().map_err(|e| e.to_string())?;
+    T::try_from(val).map_err(|e| e.to_string())
+}
+
 fn scan_wifi() -> Result<Vec<WifiNetwork>, String> {
     use zbus::blocking::Connection;
 
     let conn = Connection::system().map_err(|e| e.to_string())?;
 
-    // Query NM for wireless device paths
-    let reply: zbus::Result<Vec<zbus::zvariant::OwnedObjectPath>> = conn.call_method(
-        Some("org.freedesktop.NetworkManager"),
-        "/org/freedesktop/NetworkManager",
-        Some("org.freedesktop.NetworkManager"),
-        "GetDevices",
-        &(),
-    );
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.NetworkManager"),
+            "/org/freedesktop/NetworkManager",
+            Some("org.freedesktop.NetworkManager"),
+            "GetDevices",
+            &(),
+        )
+        .map_err(|e| e.to_string())?;
 
-    let device_paths = reply.map_err(|e| e.to_string())?;
+    let device_paths: Vec<zbus::zvariant::OwnedObjectPath> =
+        reply.body().map_err(|e| e.to_string())?;
 
     for path in device_paths {
-        // Query device type
-        let dev_type_reply: zbus::Result<u32> = conn.call_method(
-            Some("org.freedesktop.NetworkManager"),
+        let dev_type: u32 = nm_get_property(
+            &conn,
             &path,
-            Some("org.freedesktop.NetworkManager.Device"),
+            "org.freedesktop.NetworkManager.Device",
             "DeviceType",
-            &(),
-        );
-        // Type 2 represents wireless WiFi interface
-        if let Ok(2) = dev_type_reply {
-            // Trigger WiFi AP Scan
-            let _: zbus::Result<()> = conn.call_method(
+        )
+        .unwrap_or(0);
+
+        if dev_type == 2 {
+            let _ = conn.call_method(
                 Some("org.freedesktop.NetworkManager"),
                 &path,
                 Some("org.freedesktop.NetworkManager.Device.Wireless"),
@@ -318,54 +360,55 @@ fn scan_wifi() -> Result<Vec<WifiNetwork>, String> {
                 &(std::collections::HashMap::<String, zbus::zvariant::Value>::new()),
             );
 
-            // Fetch Access Points
-            let ap_reply: zbus::Result<Vec<zbus::zvariant::OwnedObjectPath>> = conn.call_method(
-                Some("org.freedesktop.NetworkManager"),
-                &path,
-                Some("org.freedesktop.NetworkManager.Device.Wireless"),
-                "GetAllAccessPoints",
-                &(),
-            );
+            let ap_msg = conn
+                .call_method(
+                    Some("org.freedesktop.NetworkManager"),
+                    &path,
+                    Some("org.freedesktop.NetworkManager.Device.Wireless"),
+                    "GetAllAccessPoints",
+                    &(),
+                )
+                .map_err(|e| e.to_string())?;
 
-            if let Ok(ap_paths) = ap_reply {
-                let mut networks = Vec::new();
-                for ap_path in ap_paths {
-                    // Read SSID (Vec<u8>)
-                    let ssid_reply: zbus::Result<Vec<u8>> = conn.call_method(
-                        Some("org.freedesktop.NetworkManager"),
-                        &ap_path,
-                        Some("org.freedesktop.NetworkManager.AccessPoint"),
-                        "Ssid",
-                        &(),
-                    );
-                    // Read Signal Strength (u8)
-                    let strength_reply: zbus::Result<u8> = conn.call_method(
-                        Some("org.freedesktop.NetworkManager"),
-                        &ap_path,
-                        Some("org.freedesktop.NetworkManager.AccessPoint"),
-                        "Strength",
-                        &(),
-                    );
-                    // Read RSN Flags (u32) for WPA/WPA2 security capability check
-                    let rsn_reply: zbus::Result<u32> = conn.call_method(
-                        Some("org.freedesktop.NetworkManager"),
-                        &ap_path,
-                        Some("org.freedesktop.NetworkManager.AccessPoint"),
-                        "RsnFlags",
-                        &(),
-                    );
+            let ap_paths: Vec<zbus::zvariant::OwnedObjectPath> =
+                ap_msg.body().map_err(|e| e.to_string())?;
 
-                    if let (Ok(ssid_bytes), Ok(strength), Ok(rsn_flags)) = (ssid_reply, strength_reply, rsn_reply) {
-                        let ssid = String::from_utf8_lossy(&ssid_bytes).trim().to_string();
-                        if !ssid.is_empty() && !networks.iter().any(|n: &WifiNetwork| n.ssid == ssid) {
-                            networks.push(WifiNetwork { ssid, strength, rsn_flags });
-                        }
+            let mut networks = Vec::new();
+            for ap_path in ap_paths {
+                let ssid_bytes = nm_get_property::<Vec<u8>>(
+                    &conn,
+                    &ap_path,
+                    "org.freedesktop.NetworkManager.AccessPoint",
+                    "Ssid",
+                );
+                let strength = nm_get_property::<u8>(
+                    &conn,
+                    &ap_path,
+                    "org.freedesktop.NetworkManager.AccessPoint",
+                    "Strength",
+                );
+                let rsn_flags = nm_get_property::<u32>(
+                    &conn,
+                    &ap_path,
+                    "org.freedesktop.NetworkManager.AccessPoint",
+                    "RsnFlags",
+                );
+
+                if let (Ok(ssid_bytes), Ok(strength), Ok(rsn_flags)) =
+                    (ssid_bytes, strength, rsn_flags)
+                {
+                    let ssid = String::from_utf8_lossy(&ssid_bytes).trim().to_string();
+                    if !ssid.is_empty() && !networks.iter().any(|n: &WifiNetwork| n.ssid == ssid) {
+                        networks.push(WifiNetwork {
+                            ssid,
+                            strength,
+                            rsn_flags,
+                        });
                     }
                 }
-                // Sort by signal strength
-                networks.sort_by(|a, b| b.strength.cmp(&a.strength));
-                return Ok(networks);
             }
+            networks.sort_by(|a, b| b.strength.cmp(&a.strength));
+            return Ok(networks);
         }
     }
 
@@ -374,14 +417,13 @@ fn scan_wifi() -> Result<Vec<WifiNetwork>, String> {
 
 // Perform D-Bus connection via NetworkManager AddAndActivateConnection2
 fn connect_to_wifi(ssid: &str, password: &str) -> Result<(), String> {
-    use zbus::blocking::Connection;
     use std::collections::HashMap;
-    use zbus::zvariant::{Value, ObjectPath};
     use std::convert::TryFrom;
+    use zbus::blocking::Connection;
+    use zbus::zvariant::{ObjectPath, Value};
 
     let conn = Connection::system().map_err(|e| e.to_string())?;
 
-    // Build settings maps
     let mut connection = HashMap::new();
 
     let mut s_con = HashMap::new();
@@ -393,28 +435,29 @@ fn connect_to_wifi(ssid: &str, password: &str) -> Result<(), String> {
     s_wifi.insert("ssid".to_string(), Value::from(ssid.as_bytes().to_vec()));
     connection.insert("802-11-wireless".to_string(), s_wifi);
 
-    let mut s_wsec = HashMap::new();
-    s_wsec.insert("key-mgmt".to_string(), Value::from("wpa-psk"));
-    connection.insert("802-11-wireless-security".to_string(), s_wsec);
+    if !password.is_empty() {
+        let mut s_wsec = HashMap::new();
+        s_wsec.insert("key-mgmt".to_string(), Value::from("wpa-psk"));
+        s_wsec.insert("psk".to_string(), Value::from(password));
+        connection.insert("802-11-wireless-security".to_string(), s_wsec);
+    }
 
-    let mut s_sec = HashMap::new();
-    s_sec.insert("psk".to_string(), Value::from(password));
-    connection.insert("802-11-security".to_string(), s_sec);
+    let empty_path = ObjectPath::try_from("/").map_err(|e| e.to_string())?;
 
-    let empty_path = ObjectPath::try_from("/").unwrap();
-
-    let _reply: zbus::Result<(zbus::zvariant::OwnedObjectPath, zbus::zvariant::OwnedObjectPath, HashMap<String, Value>)> = conn.call_method(
+    conn.call_method(
         Some("org.freedesktop.NetworkManager"),
         "/org/freedesktop/NetworkManager",
         Some("org.freedesktop.NetworkManager"),
         "AddAndActivateConnection2",
-        &(connection, &empty_path, &empty_path, HashMap::<String, Value>::new()),
-    );
-
-    match _reply {
-        Ok(_) => Ok(()),
-        Err(e) => Err(e.to_string())
-    }
+        &(
+            connection,
+            &empty_path,
+            &empty_path,
+            HashMap::<String, Value>::new(),
+        ),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 // 3. Wireless Network Page
@@ -437,7 +480,10 @@ fn build_network_page(stack: &adw::ViewStack) -> gtk::Box {
             for net in networks {
                 let row = adw::ActionRow::new();
                 row.set_title(&net.ssid);
-                row.set_subtitle(&format!("Signal strength: {}% (Security RSN: {})", net.strength, net.rsn_flags));
+                row.set_subtitle(&format!(
+                    "Signal strength: {}% (Security RSN: {})",
+                    net.strength, net.rsn_flags
+                ));
                 list_box.append(&row);
             }
         }
@@ -493,18 +539,31 @@ fn build_network_page(stack: &adw::ViewStack) -> gtk::Box {
         let stack = stack_clone2.clone();
 
         spinner.start();
+        let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let res = connect_to_wifi(&ssid, &password);
-            glib::idle_add_local(move || {
-                spinner.stop();
-                if res.is_ok() {
+            let _ = tx.send(res);
+        });
+
+        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    spinner.stop();
                     stack.set_visible_child_name("account");
-                } else {
-                    // Fallback to next screen anyway during wizard configurations
-                    stack.set_visible_child_name("account");
+                    glib::ControlFlow::Break
                 }
-                glib::ControlFlow::Break
-            });
+                Ok(Err(err)) => {
+                    spinner.stop();
+                    eprintln!("OOBE: WiFi connection failed: {}", err);
+                    stack.set_visible_child_name("account");
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    spinner.stop();
+                    glib::ControlFlow::Break
+                }
+            }
         });
     });
 
@@ -588,7 +647,7 @@ fn build_privacy_page(stack: &adw::ViewStack) -> gtk::Box {
     title_label.add_css_class("title-2");
 
     let privacy_lbl = gtk::Label::new(Some(
-        "Aetheris OS respect user privacy by default. We do not collect telemetry unless opted-in."
+        "Aetheris OS respect user privacy by default. We do not collect telemetry unless opted-in.",
     ));
     privacy_lbl.add_css_class("body");
 
@@ -596,14 +655,17 @@ fn build_privacy_page(stack: &adw::ViewStack) -> gtk::Box {
 
     let crash_row = adw::ActionRow::new();
     crash_row.set_title("Anonymized System Crash Reports");
-    crash_row.set_subtitle("Send backtrace core dumps automatically to debug visual compositor errors.");
+    crash_row
+        .set_subtitle("Send backtrace core dumps automatically to debug visual compositor errors.");
     let crash_switch = gtk::Switch::builder().active(false).build();
     crash_row.add_suffix(&crash_switch);
     group.add(&crash_row);
 
     let census_row = adw::ActionRow::new();
     census_row.set_title("Opt-In Hardware Census");
-    census_row.set_subtitle("Send hardware CPU/GPU vendor details to help prioritize driver compilation releases.");
+    census_row.set_subtitle(
+        "Send hardware CPU/GPU vendor details to help prioritize driver compilation releases.",
+    );
     let census_switch = gtk::Switch::builder().active(false).build();
     census_row.add_suffix(&census_switch);
     group.add(&census_row);
@@ -639,13 +701,14 @@ fn compile_and_apply_theme(dark_mode: bool) -> Result<(), String> {
         return Err("Design tokens base.json not found".to_string());
     };
 
-    let content = fs::read_to_string(&final_path)
-        .map_err(|e| format!("Failed to read tokens: {}", e))?;
+    let content =
+        fs::read_to_string(&final_path).map_err(|e| format!("Failed to read tokens: {}", e))?;
 
     let tokens: TokenData = serde_json::from_str(&content)
         .map_err(|e| format!("Failed to parse JSON tokens: {}", e))?;
 
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    let home =
+        std::env::var("HOME").map_err(|_| "HOME environment variable is not set".to_string())?;
 
     // 1. Determine active color scheme based on selection
     let bg_color = if dark_mode {
@@ -653,6 +716,8 @@ fn compile_and_apply_theme(dark_mode: bool) -> Result<(), String> {
     } else {
         &tokens.color.background.light_surface
     };
+
+    let fg_color = if dark_mode { "#F4F6F9" } else { "#0F172A" };
 
     let border_color = if dark_mode {
         &tokens.color.background.dark_border
@@ -675,8 +740,8 @@ fn compile_and_apply_theme(dark_mode: bool) -> Result<(), String> {
     let qt_dir = format!("{}/.config/qt6ct/qss", home);
     fs::create_dir_all(&qt_dir).ok();
     let qt_qss = format!(
-        ".QWidget {{ background-color: {}; border: 1px solid {}; color: #F4F6F9; }}\n",
-        bg_color, border_color
+        ".QWidget {{ background-color: {}; border: 1px solid {}; color: {}; }}\n",
+        bg_color, border_color, fg_color
     );
     fs::write(format!("{}/aetheris.qss", qt_dir), qt_qss).map_err(|e| e.to_string())?;
 
@@ -742,7 +807,12 @@ fn build_theme_page(stack: &adw::ViewStack, window: &adw::ApplicationWindow) -> 
 
     let window_clone = window.clone();
     finish_btn.connect_clicked(move |_| {
-        println!("OOBE: Finishing welcome wizard. Restoring user environment...");
+        if let Ok(home) = std::env::var("HOME") {
+            let state_dir = format!("{}/.local/state/aetheris", home);
+            let _ = fs::create_dir_all(&state_dir);
+            let _ = fs::write(format!("{}/oobe-complete", state_dir), "done\n");
+        }
+        println!("OOBE: Welcome wizard completed.");
         window_clone.close();
     });
 

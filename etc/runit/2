@@ -1,11 +1,24 @@
 #!/bin/sh
 # File: /etc/runit/2
-# Optimized service startup manager for Aetheris OS
+# Stage 2 service supervisor for Aetheris OS (Void Linux compatible)
 
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin
 
-# Setup early service environment paths
-mkdir -p /run/runit
+runlevel=default
+for arg in $(cat /proc/cmdline 2>/dev/null); do
+    if [ -d "/etc/runit/runsvdir/$arg" ]; then
+        runlevel="$arg"
+    fi
+done
 
-# Run the supervised services directory in parallel
-exec runsvdir -P /var/service
+mkdir -p /run/runit/runsvdir
+ln -sfn "/etc/runit/runsvdir/$runlevel" /run/runit/runsvdir/current
+
+if [ -d /run/runit/runsvdir/current ]; then
+    SVDIR=/run/runit/runsvdir/current
+else
+    SVDIR=/var/service
+fi
+
+exec env - PATH="$PATH" \
+    runsvdir -P "$SVDIR" 'log: ...........................................................................................................................................................................................................................................................................................................................................................................................................'

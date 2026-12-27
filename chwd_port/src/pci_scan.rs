@@ -21,20 +21,22 @@ pub fn scan_pci_bus() -> Result<Vec<PciDevice>, std::io::Error> {
             let path = entry.path();
             let address = entry.file_name().to_string_lossy().into_owned();
 
-            // Query vendor, device, and class registers from sysfs paths
-            let vendor = fs::read_to_string(path.join("vendor"))?
-                .trim()
-                .replace("0x", "");
-            let device = fs::read_to_string(path.join("device"))?
-                .trim()
-                .replace("0x", "");
-            let class = fs::read_to_string(path.join("class"))?
-                .trim()
-                .replace("0x", "");
+            let vendor = match fs::read_to_string(path.join("vendor")) {
+                Ok(v) => v.trim().trim_start_matches("0x").to_lowercase(),
+                Err(_) => continue,
+            };
+            let device = match fs::read_to_string(path.join("device")) {
+                Ok(d) => d.trim().trim_start_matches("0x").to_lowercase(),
+                Err(_) => continue,
+            };
+            let class = match fs::read_to_string(path.join("class")) {
+                Ok(c) => c.trim().trim_start_matches("0x").to_lowercase(),
+                Err(_) => continue,
+            };
 
-            // Extract the 4-digit base hardware class code
-            let class_code = if class.len() >= 6 {
-                class[2..6].to_string()
+            // Extract the 4-digit base+subclass code (e.g. "030000" -> "0300")
+            let class_code = if class.len() >= 4 {
+                class[..4].to_string()
             } else {
                 class.clone()
             };

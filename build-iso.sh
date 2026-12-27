@@ -1,192 +1,142 @@
 #!/bin/bash
 # File: build-iso.sh
-# Master build script to package Aetheris OS and generate a bootable ISO.
+# Master build script to assemble the Aetheris OS overlay and generate a bootable Void Linux live ISO.
+# Usage: bash build-iso.sh [--dry-run] [--custom-kernel]
 
-set -eo pipefail
+set -euo pipefail
+
+DRY_RUN=0
+USE_CUSTOM_KERNEL=0
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) DRY_RUN=1 ;;
+        --custom-kernel) USE_CUSTOM_KERNEL=1 ;;
+        --help|-h)
+            echo "Usage: bash build-iso.sh [--dry-run] [--custom-kernel]"
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown argument: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
 
 echo "=========================================================="
 echo "          Aetheris OS Live ISO Build Pipeline             "
 echo "=========================================================="
 
-# 1. Host verification
-if [ "$(uname)" != "Linux" ]; then
-    echo "Error: This script must be executed on a Linux host." >&2
+if [ "$DRY_RUN" -eq 0 ] && [ "$(uname)" != "Linux" ]; then
+    echo "Error: This script must be executed on a Linux host (or pass --dry-run)." >&2
     exit 1
 fi
 
-# 2. Dependency verification
-echo "Checking build dependencies..."
-dependencies=(git mtools qemu grub parted-devel sqlite-devel pkg-config gcc make cargo)
+REQUIRED_CMDS=(git mtools xorriso mksquashfs openssl pkg-config gcc make cargo curl sudo)
 missing=()
-for dep in "${dependencies[@]}"; do
-    if ! command -v "$dep" >/dev/null 2>&1 && ! ldconfig -p | grep -q "$dep" 2>/dev/null; then
-        missing+=("$dep")
+for cmd in "${REQUIRED_CMDS[@]}"; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        missing+=("$cmd")
     fi
 done
 
-if [ ${#missing[@]} -ne 0 ]; then
-    echo "Error: Missing host dependencies: ${missing[*]}" >&2
-    echo "Please install them via your host package manager (e.g., 'sudo xbps-install -S ${missing[*]}')." >&2
+if [ "${#missing[@]}" -ne 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+    echo "Error: Missing host commands: ${missing[*]}" >&2
+    echo "Install them on Void Linux before building the ISO." >&2
     exit 1
 fi
 
-# 3. Create clean workspace
 WORKSPACE_DIR="build_workspace"
 OVERLAY_DIR="$WORKSPACE_DIR/overlay"
-REPO_DIR="$WORKSPACE_DIR/aetheris-repo"
-echo "Initializing workspace in: $WORKSPACE_DIR..."
-rm -rf "$WORKSPACE_DIR"
-mkdir -p "$OVERLAY_DIR" "$REPO_DIR"
 
-# 4. Set up Repository Signing Keys
-if [ ! -f "keys/aetheris-repo-privkey.pem" ]; then
-    echo "Repository signing keys not found. Generating..."
-    mkdir -p scripts
-    # We will write scripts/setup-repo-keys.sh next, but we run it here if it exists
-    if [ -f "scripts/setup-repo-keys.sh" ]; then
-        bash scripts/setup-repo-keys.sh
-    fi
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] Would initialize workspace: $WORKSPACE_DIR"
+    echo "[dry-run] Would build: velocitymind, chwd_port (velocitysetup/install/store once scaffolds/deps present)"
+    echo "[dry-run] Would assemble overlay from etc/, usr/, config/, themes/, var/"
+    echo "[dry-run] Would clone void-mklive and invoke mklive.sh with Void kernel (custom=$USE_CUSTOM_KERNEL)"
+    exit 0
 fi
 
-# 5. Compile custom binaries (for backup or package templates)
+echo "Initializing workspace in: $WORKSPACE_DIR..."
+rm -rf "$WORKSPACE_DIR"
+mkdir -p "$OVERLAY_DIR/usr/bin" "$OVERLAY_DIR/usr/share/chwd/profiles/pci"
+
+# 1. Build core components into overlay
 echo "Compiling VelocityMind preloader daemon..."
-(
-    cd velocitymind
-    make clean
-    make
-)
-mkdir -p "$OVERLAY_DIR/usr/bin"
+make -C velocitymind clean all CFLAGS="-Os -Wall -Wextra -Werror -pthread"
 cp velocitymind/velocitymind "$OVERLAY_DIR/usr/bin/"
 
 echo "Compiling chwd_port hardware detection utility..."
-(
-    cd chwd_port
-    cargo build --release
-)
-cp chwd_port/target/release/chwd_port "$OVERLAY_DIR/usr/bin/chwd"
-mkdir -p "$OVERLAY_DIR/usr/share/chwd/profiles/pci"
+cargo build --release --manifest-path chwd_port/Cargo.toml
+cp chwd_port/target/release/chwd_port "$OVERLAY_DIR/usr/bin/chwd_port"
 cp chwd_port/profiles/*.toml "$OVERLAY_DIR/usr/share/chwd/profiles/pci/"
 
-echo "Compiling VelocitySetup OOBE welcome wizard..."
-(
-    cd velocitysetup
-    cargo build --release
-)
-cp velocitysetup/target/release/velocitysetup "$OVERLAY_DIR/usr/bin/"
-
-echo "Compiling VelocityInstall (installer backend)..."
-(
-    cd velocityinstall/src-tauri
-    cargo build --release
-)
-cp velocityinstall/src-tauri/target/release/velocityinstall "$OVERLAY_DIR/usr/bin/"
-
-echo "Compiling VelocityStore (software center backend)..."
-(
-    cd velocitystore/src-tauri
-    cargo build --release
-)
-cp velocitystore/src-tauri/target/release/velocitystore "$OVERLAY_DIR/usr/bin/"
-
-# 6. Bootstrap void-packages and compile custom packages via xbps-src
-echo "Cloning void-packages for xbps-src compilation..."
-git clone --depth=1 https://github.com/void-linux/void-packages.git "$WORKSPACE_DIR/void-packages"
-(
-    cd "$WORKSPACE_DIR/void-packages"
-    ./xbps-src binary-bootstrap
-)
-
-# Symlink all custom Aetheris package templates
-echo "Registering custom templates in void-packages..."
-for dir in srcpkgs/*; do
-    if [ -d "$dir" ]; then
-        pkg=$(basename "$dir")
-        ln -sf "$(pwd)/$dir" "$WORKSPACE_DIR/void-packages/srcpkgs/$pkg"
-    fi
-done
-
-# Compile custom packages
-echo "Compiling linux-aetheris kernel..."
-(
-    cd "$WORKSPACE_DIR/void-packages"
-    # Replace BORE patch placeholder checksum with actual checksum when building
-    # For build execution safety in automated scripts:
-    ./xbps-src pkg linux-aetheris
-)
-
-# Compile other custom applications
-custom_apps=(velocitymind exec-guard chwd-port velocity-install velocity-store velocity-setup)
-for app in "${custom_apps[@]}"; do
-    echo "Compiling custom package: $app..."
-    (
-        cd "$WORKSPACE_DIR/void-packages"
-        ./xbps-src pkg "$app"
-    )
-done
-
-# Copy resulting .xbps packages to local repository
-echo "Populating local Aetheris XBPS repository..."
-find "$WORKSPACE_DIR/void-packages/hostdir/binpkgs/" -name "*.xbps" -exec cp {} "$REPO_DIR/" \;
-
-# Index and sign the local repository
-echo "Indexing local repository..."
-if [ -f "keys/aetheris-repo-privkey.pem" ]; then
-    # Sign repository index using scripts/setup-repo-keys.sh logic
-    xbps-rindex --sign --signedby "Aetheris OS <packages@aetheris.org>" --privkey keys/aetheris-repo-privkey.pem "$REPO_DIR"
+# Build VelocitySetup when GTK4/Libadwaita headers are available on the host
+if pkg-config --exists gtk4 libadwaita-1; then
+    echo "Compiling VelocitySetup OOBE welcome wizard..."
+    cargo build --release --manifest-path velocitysetup/Cargo.toml
+    cp velocitysetup/target/release/velocitysetup "$OVERLAY_DIR/usr/bin/velocitysetup"
 else
-    xbps-rindex -a "$REPO_DIR"/*.xbps
+    echo "Warning: gtk4/libadwaita-1 dev headers not found; skipping velocitysetup build." >&2
 fi
 
-# 7. Compile Design Style Dictionary Tokens
-if command -v node >/dev/null 2>&1; then
-    echo "Compiling design tokens..."
-    node style-dictionary/build.js
-else
-    echo "Warning: Node.js not found. Using pre-existing theme configs."
-fi
-
-# 8. Assemble system configurations overlay
+# 2. Assemble system overlay (single source of truth; no conflicting duplicate xbps-src overlay)
 echo "Assembling system configurations overlay..."
+mkdir -p \
+    "$OVERLAY_DIR/etc/skel/.config/gtk-4.0" \
+    "$OVERLAY_DIR/etc/skel/.config/labwc" \
+    "$OVERLAY_DIR/etc/skel/.config/sfwbar" \
+    "$OVERLAY_DIR/etc/skel/.config/mako" \
+    "$OVERLAY_DIR/etc/skel/.config/qt6ct" \
+    "$OVERLAY_DIR/usr/share/aetheris/config/labwc" \
+    "$OVERLAY_DIR/usr/share/themes" \
+    "$OVERLAY_DIR/var/lib/flatpak/overrides"
 
-# Copy system-wide configurations (etc and usr)
-mkdir -p "$OVERLAY_DIR/etc" "$OVERLAY_DIR/usr/share/themes"
 cp -r etc/* "$OVERLAY_DIR/etc/"
 cp -r usr/* "$OVERLAY_DIR/usr/"
-
-# Copy labwc configs to runtime fallback source
-mkdir -p "$OVERLAY_DIR/usr/share/aetheris/config/labwc"
 cp -r config/labwc/* "$OVERLAY_DIR/usr/share/aetheris/config/labwc/"
-
-# Copy GTK4 font configurations into user skel
-mkdir -p "$OVERLAY_DIR/etc/skel/.config/gtk-4.0"
+cp -r config/labwc/* "$OVERLAY_DIR/etc/skel/.config/labwc/"
+cp -r config/sfwbar/* "$OVERLAY_DIR/etc/skel/.config/sfwbar/"
 cp -r config/gtk-4.0/* "$OVERLAY_DIR/etc/skel/.config/gtk-4.0/"
-
-# Copy user-specific configs into skel so new accounts get them
-SKEL_CONFIG="$OVERLAY_DIR/etc/skel/.config"
-mkdir -p "$SKEL_CONFIG"
-cp -r config/labwc "$SKEL_CONFIG/"
-cp -r config/sfwbar "$SKEL_CONFIG/"
-
-# Copy themes
+[ -d config/mako ] && cp -r config/mako/* "$OVERLAY_DIR/etc/skel/.config/mako/"
+[ -d config/qt6ct ] && cp -r config/qt6ct/* "$OVERLAY_DIR/etc/skel/.config/qt6ct/"
+[ -f config/theme.css ] && cp config/theme.css "$OVERLAY_DIR/usr/share/aetheris/theme.css"
+[ -f var/lib/flatpak/overrides/global ] && cp var/lib/flatpak/overrides/global "$OVERLAY_DIR/var/lib/flatpak/overrides/global"
 cp -r themes/* "$OVERLAY_DIR/usr/share/themes/"
 
-# Make sure all helper scripts are executable
-chmod +x "$OVERLAY_DIR/usr/bin/"*
+# Trust local repository public key inside the live ISO if present
+if [ -f "keys/aetheris-repo-pubkey.pem" ]; then
+    mkdir -p "$OVERLAY_DIR/var/db/xbps/keys"
+    cp keys/aetheris-repo-pubkey.pem "$OVERLAY_DIR/var/db/xbps/keys/packages@aetheris.org.pem"
+fi
 
-# 8. Bootstrap void-mklive and compile ISO
+# Ensure scripts under usr/bin and runit service scripts are executable
+find "$OVERLAY_DIR/usr/bin" -maxdepth 1 -type f -exec chmod 0755 {} +
+find "$OVERLAY_DIR/etc/sv" -type f \( -name run -o -name finish \) -exec chmod 0755 {} +
+
+# 3. Bootstrap void-mklive and build ISO
+KERNEL_PKG="linux"
+if [ "$USE_CUSTOM_KERNEL" -eq 1 ]; then
+    KERNEL_PKG="linux-aetheris"
+fi
+
 echo "Cloning void-mklive..."
 git clone --depth=1 https://github.com/void-linux/void-mklive.git "$WORKSPACE_DIR/void-mklive"
 
-echo "Building bootable live ISO..."
-# We pass base packages needed for Aetheris OS and specify our local repository
+PACKAGES=(
+    labwc sfwbar mako pipewire wireplumber bubblewrap jq sqlite-libs
+    dbus NetworkManager network-manager-applet foot xterm libnotify
+    parted cryptsetup grub efibootmgr sbsigntool socat wlrctl wtype
+    gtk4 libadwaita mesa-dri xwayland wine nohang
+)
+
+echo "Building bootable live ISO (kernel: $KERNEL_PKG)..."
 (
     cd "$WORKSPACE_DIR/void-mklive"
     sudo ./mklive.sh \
         -a x86_64 \
-        -k linux-aetheris \
+        -k "$KERNEL_PKG" \
         -o "../../aetheris-os.iso" \
-        -r "../../$REPO_DIR" \
-        -p "linux-aetheris velocitymind exec-guard chwd-port velocity-install velocity-store velocity-setup labwc sfwbar bubblewrap jq sqlite-libs sqlite dbus NetworkManager network-manager-applet xterm parted cryptsetup systemd-boot gtk4 libadwaita mesa-dri xwayland wine" \
+        -p "${PACKAGES[*]}" \
         -I "../../$OVERLAY_DIR"
 )
 

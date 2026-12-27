@@ -1,6 +1,6 @@
 #!/bin/bash
 # File: /usr/bin/steam-aetheris
-# Capability wrapper to allow Steam/Proton debug access under yama ptrace_scope=2.
-
-exec setpriv --caps "+cap_sys_ptrace" --ambient-caps "+cap_sys_ptrace" \
-  --no-new-privs /usr/bin/steam "$@"
+# Launcher wrapper for Steam on Aetheris OS.
+# Note: Do not attempt to grant ambient CAP_SYS_PTRACE from an unprivileged script;
+# setpriv fails with EPERM without file capabilities. Run Steam normally.
+exec /usr/bin/steam "$@"
