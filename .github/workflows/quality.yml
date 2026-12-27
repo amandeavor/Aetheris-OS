@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   hardware-utility:
-    name: Hardware utility (chwd_port)
+    name: Hardware utility
     runs-on: ubuntu-24.04
     steps:
       - name: Check out repository
@@ -41,7 +41,7 @@ jobs:
         run: make -C velocitymind CFLAGS="-Os -Wall -Wextra -Werror"
 
   shell-and-overlay:
-    name: Shell scripts, line endings, and configs
+    name: Shell scripts
     runs-on: ubuntu-24.04
     steps:
       - name: Check out repository
