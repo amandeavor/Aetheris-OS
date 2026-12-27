@@ -37,11 +37,11 @@ Aetheris OS explores what a responsive, hardware-aware Linux desktop can look li
 
 ## What is here today
 
-- buildable Rust hardware-detection logic and declarative PCI/USB driver profiles;
-- early installer, software-center, and first-boot application code;
-- a working C and SQLite application preloader prototype;
-- runit services, security policies, desktop configuration, and XBPS templates;
-- architecture, security, packaging, and release-planning documentation.
+- CI-tested Rust hardware-detection utility (`chwd_port`) with fixed PCI/USB profile matching, CLI flags (`--autoconfigure`, `--list`, `--dry-run`, `--profiles`), and safe `xbps-install` invocation;
+- a hardened C and SQLite application preloader (`velocitymind`) compiling cleanly under `-Wall -Wextra -Werror` with `/run/velocitymind/velocitymind.sock`, automatic `applications` lookup, and `poll()`-based clean shutdown;
+- Tauri v2 + Vite/Svelte project scaffolds and hardened Rust backends for `velocityinstall` (fail-closed `autoinstall.toml`, `partprobe`/LUKS2 fixes) and `velocitystore` (safe XBPS CLI wrappers, traversal-hardened Flatpak overrides);
+- GTK4/Libadwaita first-boot wizard (`velocitysetup`) with fixed `zbus` 3.x NetworkManager integration and theme/accessibility separation;
+- hardened Void Linux/runit system overlay (`etc/`, `usr/`, `config/`, `var/`), LF-enforced CI (`shellcheck`, `sh -n`/`bash -n`, JSON/XML, CRLF checks), and non-destructive `build-iso.sh --dry-run`.
 
 The repository is currently for contributors and reviewers. End-user installation begins with the first signed developer preview.
 
@@ -64,13 +64,13 @@ Most desktop distributions assemble mature upstream components. Aetheris keeps t
 
 | Component | Purpose | Stack | Maturity |
 | :--- | :--- | :--- | :--- |
-| **`chwd_port`** | Match detected hardware against driver profiles and apply packages or services | Rust | Prototype |
-| **`velocitymind`** | Learn application transitions and warm likely binaries into the page cache | C, SQLite | Prototype |
-| **`velocityinstall`** | Graphical installation and partitioning flow | Rust, Tauri, Svelte | Early prototype |
-| **`velocitystore`** | XBPS and Flatpak software management | Rust, Tauri, Svelte | Early prototype |
-| **`velocitysetup`** | First-boot account, network, privacy, and accessibility setup | Rust, GTK4, Libadwaita | Early prototype |
+| **`chwd_port`** | Match detected hardware against driver profiles and apply packages or services | Rust | CI-tested prototype |
+| **`velocitymind`** | Learn application transitions and warm likely binaries into the page cache | C, SQLite | CI-tested prototype |
+| **`velocityinstall`** | Graphical installation and partitioning flow | Rust, Tauri v2, Svelte | Prototype (scaffolded; install steps 4–7 WIP) |
+| **`velocitystore`** | XBPS and Flatpak software management | Rust, Tauri v2, Svelte | Prototype (scaffolded; live catalog/updates WIP) |
+| **`velocitysetup`** | First-boot account, network, privacy, and accessibility setup | Rust, GTK4, Libadwaita | Prototype (Locale/Account/Privacy backends WIP) |
 | **`srcpkgs`** | Void package templates for Aetheris components and kernel experiments | XBPS | Experimental |
-| **`config`, `etc`, `usr`** | Desktop, service, security, and system overlay | Shell, system config | Experimental |
+| **`config`, `etc`, `usr`** | Desktop, service, security, and system overlay | Shell, system config | CI-validated overlay |
 
 See the [component status](docs/component-status.md) for known limitations and validation commands.
 
@@ -105,27 +105,29 @@ git clone https://github.com/amandeavor/Aetheris-OS.git
 cd Aetheris-OS
 ```
 
-2. Check the Rust component.
+2. Check and test the Rust hardware utility (safe, read-only).
 
 ```bash
 cargo fmt --manifest-path chwd_port/Cargo.toml -- --check
 cargo check --locked --manifest-path chwd_port/Cargo.toml
+cargo test --locked --manifest-path chwd_port/Cargo.toml
+```
+
+On a Linux development host with SQLite headers installed, you can also compile the preloader daemon independently or dry-run the ISO builder:
+
+```bash
+make -C velocitymind CFLAGS="-Os -Wall -Wextra -Werror -pthread"
+bash build-iso.sh --dry-run
 ```
 
 3. Pick a scoped task and introduce yourself on the issue.
 
 - [Implement spring-physics animation timing configuration](https://github.com/amandeavor/Aetheris-OS/issues/25)
 - [Document the hardware profile format](https://github.com/amandeavor/Aetheris-OS/issues/21)
-- [VelocityMind safe local development guide](velocitymind/DEVELOPING.md) (issue #22 completed)
+- [VelocityMind safe local development guide](velocitymind/DEVELOPING.md)
 - [Browse all good first issues](https://github.com/amandeavor/Aetheris-OS/labels/good%20first%20issue)
 
-On a Linux development host with SQLite headers installed, you can also compile the preloader daemon independently:
-
-```bash
-make -C velocitymind CFLAGS="-Os -Wall -Wextra -Werror"
-```
-
-The full `build-iso.sh` path is intended for an isolated Void Linux build environment. It downloads upstream sources, compiles packages, uses `sudo`, and creates a disposable build workspace. Read the script before running it.
+The full `build-iso.sh` path is intended for an isolated Void Linux build environment. By default it uses Void's `linux` kernel (`--custom-kernel` opts into `linux-aetheris`), uses `sudo`, and creates a disposable `build_workspace/`. Read the script before running it.
 
 ---
 
