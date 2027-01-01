@@ -11,4 +11,4 @@ adw = { version = "0.6", package = "libadwaita" }
 zeroize = { version = "1.7", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-zbus = "3.14"
+zbus = "6.9"
